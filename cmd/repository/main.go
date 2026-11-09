@@ -19,24 +19,36 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/joho/godotenv"
-	"github.com/julienschmidt/httprouter"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/ttab/elephant-repository/internal"
 	"github.com/ttab/elephant-repository/internal/cmd"
 	"github.com/ttab/elephant-repository/postgres"
 	"github.com/ttab/elephant-repository/repository"
-	"github.com/ttab/elephant-repository/schema"
 	"github.com/ttab/elephant-repository/sinks"
 	"github.com/ttab/elephantine"
 	"github.com/ttab/elephantine/pg"
+	"github.com/ttab/elephantine/pg/joblock"
 	"github.com/ttab/langos"
-	"github.com/twitchtv/twirp"
 	"github.com/urfave/cli/v3"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/time/rate"
 )
 
 var version string // set via -ldflags at build time
+
+// pubsubRetryOptions restarts the notification listener about every five
+// seconds for as long as it keeps failing, the same pacing elephant-user gives
+// its subscriber. Pinning the floor, the ceiling and the minimum runtime to
+// the same value flattens the library's exponential curve into a static five
+// second backoff: while the listener is down every eventlog long-poll only
+// returns on its wait timeout, so a restart that backed off towards the
+// default one minute ceiling would stretch an outage by up to a minute for
+// the price of one connection attempt per replica every five seconds.
+// GiveUpAfter is left at zero, so it never gives up.
+var pubsubRetryOptions = elephantine.RetryOptions{
+	BackoffFloor: 5 * time.Second,
+	BackoffCeil:  5 * time.Second,
+	MinRuntime:   5 * time.Second,
+}
 
 func main() {
 	err := godotenv.Load()
@@ -99,6 +111,16 @@ func main() {
 				Name:    "db-bouncer",
 				Usage:   "Connection string routed through PgBouncer, used for all DB operations except pubsub",
 				Sources: cli.EnvVars("BOUNCER_CONN_STRING"),
+			},
+			&cli.IntFlag{
+				Name:    "db-max-conns",
+				Sources: cli.EnvVars("DB_MAX_CONNS"),
+				Value:   cmd.DefaultDBMaxConns,
+				Usage: `Maximum size of the Postgres connection pool used for
+queries. Overrides pool_max_conns in the connection string. Zero or less leaves
+the pool to size itself, which means max(4, NumCPU()) read from the node's
+cpuset. With a bouncer configured the direct pool is fixed at 2 and this applies
+to the bouncer pool.`,
 			},
 			&cli.StringFlag{
 				Name:    "db-parameter",
@@ -199,13 +221,6 @@ func main() {
 				Sources: cli.EnvVars("EVENTLOG_STREAM_RATE"),
 			},
 			&cli.BoolFlag{
-				Name: "migrate-db",
-				Usage: `Perform database migrations.
-Intended for bootstrapping disposable environments. Having this always on in
-production is a BAD IDEA! Migrations can be expensive and need to be planned.`,
-				Sources: cli.EnvVars("MIGRATE_DB"),
-			},
-			&cli.BoolFlag{
 				Name: "emit-workflow-event",
 				Usage: `Emit the legacy standalone "workflow" event alongside the
 workflow_state fields that are folded onto the triggering document or status
@@ -256,7 +271,6 @@ func runServer(ctx context.Context, c *cli.Command) error {
 		eventlogBufSize   = c.Int("eventlog-buffer-size")
 		eventlogBurst     = c.Int("eventlog-stream-burst")
 		eventlogRate      = c.Float("eventlog-stream-rate")
-		migrateDB         = c.Bool("migrate-db")
 		emitWorkflowEvent = c.Bool("emit-workflow-event")
 		emitACLEvent      = c.Bool("emit-acl-event")
 	)
@@ -290,7 +304,7 @@ func runServer(ctx context.Context, c *cli.Command) error {
 		return fmt.Errorf("set up authentication: %w", err)
 	}
 
-	instrument, err := elephantine.NewHTTPClientIntrumentation(prometheus.DefaultRegisterer)
+	instrument, err := elephantine.NewHTTPClientInstrumentation(prometheus.DefaultRegisterer)
 	if err != nil {
 		return fmt.Errorf(
 			"failed to set up HTTP client instrumentation: %w", err)
@@ -301,10 +315,10 @@ func runServer(ctx context.Context, c *cli.Command) error {
 	s3Conf.HTTPClient = &http.Client{
 		Timeout: 1 * time.Minute,
 		Transport: &http.Transport{
-			Dial: (&net.Dialer{
+			DialContext: (&net.Dialer{
 				Timeout:   30 * time.Second,
 				KeepAlive: 30 * time.Second,
-			}).Dial,
+			}).DialContext,
 			TLSHandshakeTimeout:   10 * time.Second,
 			ResponseHeaderTimeout: 10 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
@@ -323,73 +337,37 @@ func runServer(ctx context.Context, c *cli.Command) error {
 			"failed to create S3 client: %w", err)
 	}
 
-	presignClient := s3.NewPresignClient(s3Client,
-		s3.WithPresignExpires(15*time.Minute))
-
-	dbpool, err := pgxpool.New(ctx, conf.DB)
+	// Queries run through the bouncer when one is configured, sized by
+	// --db-max-conns, while the pubsub pool stays a direct connection
+	// because LISTEN/NOTIFY doesn't survive transaction pooling. Without a
+	// bouncer the two are the same pool: an empty bouncer string, or one
+	// equal to the direct string, is "no bouncer" to NewPools, so the
+	// setting is passed through rather than branched on. The pubsub pool's
+	// size is pg.DefaultPubSubMaxConns and not ours to pick.
+	pools, err := pg.NewPools(ctx, prometheus.DefaultRegisterer,
+		conf.DB, conf.DBMaxConns,
+		pg.WithBouncer(conf.DBBouncer),
+		pg.WithPubSub(),
+	)
 	if err != nil {
-		return fmt.Errorf("unable to create connection pool: %w", err)
+		return fmt.Errorf("create database pools: %w", err)
 	}
 
 	defer func() {
 		// Don't block for close.
-		go dbpool.Close()
+		go pools.Close()
 	}()
 
-	err = dbpool.Ping(ctx)
-	if err != nil {
-		return fmt.Errorf("connect to database: %w", err)
-	}
+	dbpool := pools.Main
+	pubsubPool := pools.PubSub
 
-	// The pubsub pool uses a direct connection to PostgreSQL, as
-	// LISTEN/NOTIFY is not supported through PgBouncer. When no
-	// separate bouncer connection string is configured we share a
-	// single pool for both.
-	pubsubPool := dbpool
-
-	if conf.DBBouncer != conf.DB {
-		dbpool, err = pgxpool.New(ctx, conf.DBBouncer)
-		if err != nil {
-			return fmt.Errorf("unable to create bouncer connection pool: %w", err)
-		}
-
-		defer func() {
-			go dbpool.Close()
-		}()
-
-		err = dbpool.Ping(ctx)
-		if err != nil {
-			return fmt.Errorf("connect to bouncer database: %w", err)
-		}
-	}
-
-	poolMetrics := elephantine.NewMetricsHelper(prometheus.DefaultRegisterer)
-
-	poolMetrics.Collector("main",
-		pg.NewPoolStatCollector(dbpool, "main"))
-
-	if pubsubPool != dbpool {
-		poolMetrics.Collector("pubsub",
-			pg.NewPoolStatCollector(pubsubPool, "pubsub"))
-	}
-
-	err = poolMetrics.Err()
-	if err != nil {
-		return fmt.Errorf("register connection pool metrics: %w", err)
-	}
-
-	if migrateDB {
-		logger.Info("migrating database schema")
-
-		err = internal.Migrate(stopCtx, dbpool, schema.Migrations)
-		if err != nil {
-			return fmt.Errorf("migrate database: %w", err)
-		}
-	}
+	logger.InfoContext(ctx, "created connection pools",
+		"max_conns", dbpool.Config().MaxConns,
+		"direct_max_conns", pubsubPool.Config().MaxConns,
+		"bouncer", pubsubPool != dbpool)
 
 	assets := repository.NewAssetBucket(
-		logger, presignClient,
-		s3Client, conf.AssetBucket)
+		logger, s3Client, conf.AssetBucket)
 
 	var inMet []repository.MetricCalculator
 
@@ -412,12 +390,31 @@ func runServer(ctx context.Context, c *cli.Command) error {
 		return fmt.Errorf("failed to create doc store: %w", err)
 	}
 
-	go store.RunListener(stopCtx, pubsubPool)
+	// The notification listener is restarted for as long as it keeps
+	// failing. elephantine's subscriber reconnects by itself when its own
+	// pings stop arriving, but returns on other connection errors, such as
+	// a database failover resetting the LISTEN connection, and a listener
+	// that stays down leaves every notification-driven path to its
+	// fallback: the reload loops to their five-minute timers, and the
+	// eventlog long-polls, SSE and the document stream with no fallback at
+	// all, so events reach their consumers on the poll timeout only.
+	listenerGroup := elephantine.NewErrGroup(stopCtx, logger)
+
+	listenerGroup.GoWithRetries("pubsub", pubsubRetryOptions,
+		func(ctx context.Context) error {
+			err := store.RunListener(ctx, pubsubPool)
+			if err != nil && ctx.Err() == nil {
+				return fmt.Errorf("run listener: %w", err)
+			}
+
+			return nil
+		})
+
 	go store.RunCleaner(stopCtx, 5*time.Minute)
 
-	bootstrapLock, err := pg.NewJobLock(
+	bootstrapLock, err := joblock.New(
 		dbpool, logger, "bootstrap-generation",
-		pg.JobLockOptions{})
+		joblock.Options{})
 	if err != nil {
 		return fmt.Errorf("create bootstrap generation lock: %w", err)
 	}
@@ -485,10 +482,10 @@ func runServer(ctx context.Context, c *cli.Command) error {
 		}
 
 		go func() {
-			err := pg.RunInJobLock(ctx,
+			err := joblock.Run(ctx,
 				dbpool, log,
 				"eventlog-builder", "eventlog-builder",
-				pg.JobLockOptions{},
+				joblock.Options{},
 				func(ctx context.Context) error {
 					return builder.Run(ctx)
 				})
@@ -573,10 +570,10 @@ func runServer(ctx context.Context, c *cli.Command) error {
 
 			err := scheduler.RunInJobLock(
 				ctx, nil,
-				func() (*pg.JobLock, error) {
-					return pg.NewJobLock(
+				func() (*joblock.Lock, error) {
+					return joblock.New(
 						dbpool, logger, "scheduler",
-						pg.JobLockOptions{})
+						joblock.Options{})
 				})
 			if err != nil {
 				logger.Error(
@@ -587,72 +584,8 @@ func runServer(ctx context.Context, c *cli.Command) error {
 	}
 
 	schemaService := repository.NewSchemasService(logger, store)
-	workflowService := repository.NewWorkflowsService(store)
+	workflowService := repository.NewWorkflowsService(logger, store)
 	metricsService := repository.NewMetricsService(store)
-
-	router := httprouter.New()
-
-	var opts repository.ServerOptions
-
-	opts.SetJWTValidation(auth.AuthParser)
-
-	metrics, err := elephantine.NewTwirpMetricsHooks()
-	if err != nil {
-		return fmt.Errorf("failed to create twirp metrics hook: %w", err)
-	}
-
-	opts.Hooks = twirp.ChainHooks(
-		elephantine.LoggingHooks(logger),
-		metrics,
-	)
-
-	routerOpts := []repository.RouterOption{
-		repository.WithDocumentsAPI(docService, opts),
-		repository.WithSchemasAPI(schemaService, opts),
-		repository.WithWorkflowsAPI(workflowService, opts),
-		repository.WithMetricsAPI(metricsService, opts),
-		repository.WithSigningKeys(dbpool),
-	}
-
-	var sseSubsystem *repository.SSE
-
-	if !noSSE {
-		sse, err := repository.NewSSE(setupCtx, logger.With(
-			elephantine.LogKeyComponent, "sse",
-		), store)
-		if err != nil {
-			return fmt.Errorf("failed to set up SSE server: %w", err)
-		}
-
-		routerOpts = append(routerOpts,
-			repository.WithSSE(sse.HTTPHandler(), opts))
-
-		sseSubsystem = sse
-	}
-
-	if !noWebsocket {
-		socket, err := repository.NewSocketHandler(
-			grace.CancelOnQuit(ctx), logger, prometheus.DefaultRegisterer,
-			store, docCache, auth.AuthParser, &socketKey.PublicKey,
-			corsHosts,
-			repository.EventlogStreamConfig{
-				BufferSize: eventlogBufSize,
-				Rate:       rate.Limit(eventlogRate),
-				Burst:      eventlogBurst,
-			},
-		)
-		if err != nil {
-			return fmt.Errorf("set up socket handler: %w", err)
-		}
-
-		routerOpts = append(routerOpts,
-			repository.WithWebsocket(socket))
-	}
-
-	err = repository.SetUpRouter(router, routerOpts...)
-	if err != nil {
-		return fmt.Errorf("failed to set up router: %w", err)
-	}
 
 	var serverOpts []elephantine.APIServerOption
 
@@ -676,9 +609,65 @@ func runServer(ctx context.Context, c *cli.Command) error {
 
 	srv.CORS.AllowedHeaders = append(srv.CORS.AllowedHeaders, "Last-Event-ID")
 
-	srv.Mux.Handle("/", router)
+	// One value configures both mounts: the Twirp hooks, the Connect
+	// interceptors and the authentication middleware in front of them. The
+	// RPC collectors are shared between the stacks, so this is also what
+	// registers them, and nothing else may.
+	svcOpt, err := elephantine.NewDefaultServiceOptions(
+		logger, auth.AuthParser, prometheus.DefaultRegisterer,
+		elephantine.ServiceAuthRequired)
+	if err != nil {
+		return fmt.Errorf("set up service options: %w", err)
+	}
 
-	srv.Health.AddReadyFunction("s3", func(ctx context.Context) error {
+	repository.RegisterAPIs(srv, svcOpt,
+		docService, schemaService, workflowService, metricsService)
+
+	repository.RegisterSigningKeys(srv, dbpool)
+
+	var sseSubsystem *repository.SSE
+
+	if !noSSE {
+		sse, err := repository.NewSSE(setupCtx, logger.With(
+			elephantine.LogKeyComponent, "sse",
+		), store)
+		if err != nil {
+			return fmt.Errorf("failed to set up SSE server: %w", err)
+		}
+
+		repository.RegisterSSE(srv, svcOpt, sse.HTTPHandler())
+
+		sseSubsystem = sse
+	}
+
+	if !noWebsocket {
+		socket, err := repository.NewSocketHandler(
+			grace.CancelOnQuit(ctx), logger, prometheus.DefaultRegisterer,
+			store, docCache, auth.AuthParser, &socketKey.PublicKey,
+			corsHosts,
+			repository.EventlogStreamConfig{
+				BufferSize: eventlogBufSize,
+				Rate:       rate.Limit(eventlogRate),
+				Burst:      eventlogBurst,
+			},
+		)
+		if err != nil {
+			return fmt.Errorf("set up socket handler: %w", err)
+		}
+
+		repository.RegisterWebsocket(srv, socket)
+	}
+
+	// The S3 check is optional so that an archive bucket outage doesn't take
+	// every replica out of rotation at once. The synchronous API is still
+	// substantially useful without S3 — reads and document writes only need
+	// Postgres, and it's only uploads and attachment downloads that fail — so
+	// failing readiness fleet-wide turns a degraded dependency into a total
+	// outage. The check still reports "ok": false and drives
+	// health_check_up{name="s3"} to 0, so it stays alertable; it just doesn't
+	// deregister the pod. Archiving durability is enforced by the archiver
+	// exiting the process, not by this probe.
+	srv.Health.AddOptionalReadyFunction("s3", func(ctx context.Context) error {
 		testUUID := uuid.New()
 
 		key := fmt.Sprintf(
@@ -752,6 +741,15 @@ func runServer(ctx context.Context, c *cli.Command) error {
 		err := typeConfs.Run(gCtx, store)
 		if err != nil {
 			return fmt.Errorf("run type configurations: %w", err)
+		}
+
+		return nil
+	})
+
+	serverGroup.Go(func() error {
+		err := listenerGroup.Wait()
+		if err != nil {
+			return fmt.Errorf("run notification listener: %w", err)
 		}
 
 		return nil

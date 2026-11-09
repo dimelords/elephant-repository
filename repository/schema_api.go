@@ -10,11 +10,13 @@ import (
 	"log/slog"
 	"time"
 
+	"connectrpc.com/connect"
 	rpc_newsdoc "github.com/ttab/elephant-api/newsdoc"
 	"github.com/ttab/elephant-api/repository"
+	"github.com/ttab/elephantine"
+	"github.com/ttab/elephantine/rpc"
 	"github.com/ttab/newsdoc"
 	"github.com/ttab/revisor"
-	"github.com/twitchtv/twirp"
 )
 
 func NewSchemasService(logger *slog.Logger, store SchemaStore) *SchemasService {
@@ -37,9 +39,25 @@ func (a *SchemasService) GetDocumentTypes(
 	ctx context.Context,
 	_ *repository.GetDocumentTypesRequest,
 ) (*repository.GetDocumentTypesResponse, error) {
+	_, err := RequireAnyScope(ctx, ScopeSchemaAdmin, ScopeSchemaRead, ScopeDocumentRead)
+	if err != nil {
+		return nil, err
+	}
+
 	schemas, err := a.store.GetActiveSchemas(ctx)
 	if err != nil {
-		return nil, twirp.InternalErrorf("get schemas: %v", err)
+		return nil, rpc.Internalf("get schemas: %v", err)
+	}
+
+	// Variant types like "core/article#timeless" are configured through the
+	// type configuration rather than declared in a schema, but they are
+	// document types in their own right: statuses, workflows and documents
+	// are all keyed on the full type name. List them alongside the declared
+	// types, otherwise a client enumerating types never sees the
+	// configuration that has been made for a variant.
+	configs, err := a.store.GetTypeConfigurations(ctx)
+	if err != nil {
+		return nil, rpc.Internalf("get type configurations: %v", err)
 	}
 
 	var declared []string
@@ -51,6 +69,11 @@ func (a *SchemasService) GetDocumentTypes(
 			}
 
 			declared = append(declared, doc.Declares)
+
+			for _, variant := range configs[doc.Declares].Variants {
+				declared = append(declared,
+					doc.Declares+"#"+variant)
+			}
 		}
 	}
 
@@ -71,17 +94,17 @@ func (a *SchemasService) ConfigureType(
 	}
 
 	if req.Type == "" {
-		return nil, twirp.RequiredArgumentError("type")
+		return nil, rpc.RequiredArgument("type")
 	}
 
 	if req.Configuration == nil {
-		return nil, twirp.RequiredArgumentError("configuration")
+		return nil, rpc.RequiredArgument("configuration")
 	}
 
 	err = a.store.ConfigureType(ctx, req.Type,
 		typeConfigurationFromRPC(req.Configuration))
 	if err != nil {
-		return nil, twirp.InternalErrorf("store type configuration: %v", err)
+		return nil, rpc.Internalf("store type configuration: %v", err)
 	}
 
 	return &repository.ConfigureTypeResponse{}, nil
@@ -99,12 +122,12 @@ func (a *SchemasService) GetTypeConfiguration(
 	}
 
 	if req.Type == "" {
-		return nil, twirp.RequiredArgumentError("type")
+		return nil, rpc.RequiredArgument("type")
 	}
 
 	conf, err := a.store.GetTypeConfiguration(ctx, req.Type)
-	if IsDocStoreErrorCode(err, ErrCodeNotFound) {
-		return nil, twirp.NewErrorf(twirp.NotFound,
+	if IsStoreErrorCode(err, ErrCodeNotFound) {
+		return nil, rpc.Errorf(connect.CodeNotFound,
 			"could not find type configuration: %v", err)
 	}
 
@@ -117,9 +140,14 @@ func (a *SchemasService) GetTypeConfiguration(
 func (a *SchemasService) GetMetaTypes(
 	ctx context.Context, _ *repository.GetMetaTypesRequest,
 ) (*repository.GetMetaTypesResponse, error) {
+	_, err := RequireAnyScope(ctx, ScopeSchemaAdmin, ScopeSchemaRead)
+	if err != nil {
+		return nil, err
+	}
+
 	types, err := a.store.GetMetaTypes(ctx)
 	if err != nil {
-		return nil, twirp.InternalErrorf("read meta type info: %v", err)
+		return nil, rpc.Internalf("read meta type info: %v", err)
 	}
 
 	var res repository.GetMetaTypesResponse
@@ -139,9 +167,14 @@ func (a *SchemasService) ListActive(
 	ctx context.Context,
 	_ *repository.ListActiveSchemasRequest,
 ) (*repository.ListActiveSchemasResponse, error) {
+	_, err := RequireAnyScope(ctx, ScopeSchemaAdmin, ScopeSchemaRead)
+	if err != nil {
+		return nil, err
+	}
+
 	schemas, err := a.store.ListActiveSchemas(ctx)
 	if err != nil {
-		return nil, twirp.InternalErrorf("read schema info: %v", err)
+		return nil, rpc.Internalf("read schema info: %v", err)
 	}
 
 	res := repository.ListActiveSchemasResponse{
@@ -172,12 +205,12 @@ func (a *SchemasService) RegisterMetaType(
 	}
 
 	if req.Type == "" {
-		return nil, twirp.RequiredArgumentError("type")
+		return nil, rpc.RequiredArgument("type")
 	}
 
 	err = a.store.RegisterMetaType(ctx, req.Type, req.Exclusive)
 	if err != nil {
-		return nil, fmt.Errorf("register meta type: %w", err)
+		return nil, rpc.Internalf("register meta type: %w", err)
 	}
 
 	return &repository.RegisterMetaTypeResponse{}, nil
@@ -193,18 +226,18 @@ func (a *SchemasService) RegisterMetaTypeUse(
 	}
 
 	if req.MainType == "" {
-		return nil, twirp.RequiredArgumentError("main_type")
+		return nil, rpc.RequiredArgument("main_type")
 	}
 
 	if req.MetaType == "" {
-		return nil, twirp.RequiredArgumentError("meta_type")
+		return nil, rpc.RequiredArgument("meta_type")
 	}
 
 	err = a.store.RegisterMetaTypeUse(ctx, req.MainType, req.MetaType)
-	if errors.As(err, &DocStoreError{}) {
-		return nil, twirp.InvalidArgument.Error(err.Error())
+	if errors.As(err, &StoreError{}) {
+		return nil, rpc.Errorf(connect.CodeInvalidArgument, "%w", err)
 	} else if err != nil {
-		return nil, fmt.Errorf("register meta type use: %w", err)
+		return nil, rpc.Internalf("register meta type use: %w", err)
 	}
 
 	return &repository.RegisterMetaTypeUseResponse{}, nil
@@ -221,7 +254,7 @@ func (a *SchemasService) GetAllActive(
 
 	changed, err := a.waitForSchemaChange(ctx, req.Known, req.WaitSeconds)
 	if err != nil {
-		return nil, fmt.Errorf("wait for schema changes: %w", err)
+		return nil, rpc.Internalf("wait for schema changes: %w", err)
 	}
 
 	if !changed && req.OnlyChanged {
@@ -232,7 +265,7 @@ func (a *SchemasService) GetAllActive(
 
 	schemas, err := a.store.GetActiveSchemas(ctx)
 	if err != nil {
-		return nil, fmt.Errorf(
+		return nil, rpc.Internalf(
 			"retrieve active schemas: %w", err)
 	}
 
@@ -250,7 +283,7 @@ func (a *SchemasService) GetAllActive(
 
 		data, err := json.Marshal(schemas[i].Specification)
 		if err != nil {
-			return nil, fmt.Errorf(
+			return nil, rpc.Internalf(
 				"marshal %q@%s specification for response: %w",
 				schemas[i].Name, schemas[i].Version, err)
 		}
@@ -272,7 +305,15 @@ func (a *SchemasService) GetAllActive(
 		res.Removed = append(res.Removed, requested)
 	}
 
-	genID, _ := a.store.GetActiveGenerationID(ctx)
+	genID, err := a.store.GetActiveGenerationID(ctx)
+	if err != nil {
+		// The schemas themselves are the useful part of the response, so
+		// don't fail the call over the generation ID, but don't drop the
+		// error on the floor either.
+		a.logger.ErrorContext(ctx, "failed to read active generation ID",
+			elephantine.LogKeyError, err)
+	}
+
 	res.GenerationId = genID
 
 	return &res, nil
@@ -327,18 +368,18 @@ func (a *SchemasService) Get(
 	}
 
 	if req.Name == "" {
-		return nil, twirp.RequiredArgumentError("name")
+		return nil, rpc.RequiredArgument("name")
 	}
 
 	schema, err := a.store.GetSchema(ctx, req.Name, req.Version)
 	if err != nil {
-		return nil, twirp.InternalErrorf(
+		return nil, rpc.Internalf(
 			"retrieve schema: %w", err)
 	}
 
 	data, err := json.Marshal(schema.Specification)
 	if err != nil {
-		return nil, fmt.Errorf(
+		return nil, rpc.Internalf(
 			"marshal specification for response: %w",
 			err)
 	}
@@ -359,7 +400,7 @@ func (a *SchemasService) RegisterGeneration(
 	}
 
 	if len(req.Schemas) == 0 {
-		return nil, twirp.RequiredArgumentError("schemas")
+		return nil, rpc.RequiredArgument("schemas")
 	}
 
 	activation := GenerationStatusDeactivated
@@ -379,11 +420,11 @@ func (a *SchemasService) RegisterGeneration(
 
 	for _, s := range req.Schemas {
 		if s.Name == "" {
-			return nil, twirp.RequiredArgumentError("schemas[].name")
+			return nil, rpc.RequiredArgument("schemas[].name")
 		}
 
 		if s.Version == "" {
-			return nil, twirp.RequiredArgumentError("schemas[].version")
+			return nil, rpc.RequiredArgument("schemas[].version")
 		}
 
 		var spec revisor.ConstraintSet
@@ -391,7 +432,7 @@ func (a *SchemasService) RegisterGeneration(
 		if s.Spec != "" {
 			err = json.Unmarshal([]byte(s.Spec), &spec)
 			if err != nil {
-				return nil, twirp.InvalidArgument.Errorf(
+				return nil, rpc.Errorf(connect.CodeInvalidArgument,
 					"invalid schema spec for %q: %v", s.Name, err)
 			}
 		}
@@ -411,7 +452,7 @@ func (a *SchemasService) RegisterGeneration(
 
 		canonical, cErr := json.Marshal(doc)
 		if cErr != nil {
-			return nil, twirp.InvalidArgument.Errorf(
+			return nil, rpc.Errorf(connect.CodeInvalidArgument,
 				"canonicalize exemplar: %v", cErr)
 		}
 
@@ -441,7 +482,7 @@ func (a *SchemasService) RegisterGeneration(
 
 		val, vErr := revisor.NewValidator(constraints...)
 		if vErr != nil {
-			return nil, twirp.InvalidArgument.Errorf(
+			return nil, rpc.Errorf(connect.CodeInvalidArgument,
 				"schemas cannot form a valid validator: %v", vErr)
 		}
 
@@ -449,19 +490,19 @@ func (a *SchemasService) RegisterGeneration(
 			var doc newsdoc.Document
 
 			if uErr := json.Unmarshal(ex.Document, &doc); uErr != nil {
-				return nil, twirp.InvalidArgument.Errorf(
+				return nil, rpc.Errorf(connect.CodeInvalidArgument,
 					"invalid exemplar document %q: %v",
 					ex.Name, uErr)
 			}
 
 			results, vErr := val.ValidateDocument(ctx, &doc)
 			if vErr != nil {
-				return nil, fmt.Errorf(
+				return nil, rpc.Internalf(
 					"validate exemplar %q: %w", ex.Name, vErr)
 			}
 
 			if len(results) > 0 {
-				return nil, twirp.InvalidArgument.Errorf(
+				return nil, rpc.Errorf(connect.CodeInvalidArgument,
 					"exemplar %q has %d validation errors: %s",
 					ex.Name, len(results), results[0].String())
 			}
@@ -474,7 +515,7 @@ func (a *SchemasService) RegisterGeneration(
 		Exemplars:  exemplars,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("register generation: %w", err)
+		return nil, rpc.Internalf("register generation: %w", err)
 	}
 
 	return &repository.RegisterGenerationResponse{
@@ -492,7 +533,7 @@ func (a *SchemasService) SetActive(
 	}
 
 	if req.GenerationId == 0 {
-		return nil, twirp.RequiredArgumentError("generation_id")
+		return nil, rpc.RequiredArgument("generation_id")
 	}
 
 	var activation SchemaGenerationStatus
@@ -505,19 +546,19 @@ func (a *SchemasService) SetActive(
 	case repository.SchemaActivation_ACTIVATION_DEACTIVATED:
 		activation = GenerationStatusDeactivated
 	case repository.SchemaActivation_ACTIVATION_UNKNOWN:
-		return nil, twirp.InvalidArgumentError(
+		return nil, rpc.InvalidArgument(
 			"activation", "invalid activation value")
 	}
 
 	err = a.store.SetGenerationStatus(ctx, req.GenerationId, activation)
 
 	switch {
-	case IsDocStoreErrorCode(err, ErrCodeBadRequest):
-		return nil, twirp.InvalidArgument.Error(err.Error())
-	case IsDocStoreErrorCode(err, ErrCodeNotFound):
-		return nil, twirp.NotFound.Error(err.Error())
+	case IsStoreErrorCode(err, ErrCodeBadRequest):
+		return nil, rpc.Errorf(connect.CodeInvalidArgument, "%w", err)
+	case IsStoreErrorCode(err, ErrCodeNotFound):
+		return nil, rpc.NotFound(err.Error())
 	case err != nil:
-		return nil, fmt.Errorf("set generation status: %w", err)
+		return nil, rpc.Internalf("set generation status: %w", err)
 	}
 
 	return &repository.SetActiveSchemasResponse{}, nil
@@ -534,7 +575,7 @@ func (a *SchemasService) ListGenerations(
 
 	generations, err := a.store.ListGenerations(ctx, req.Before)
 	if err != nil {
-		return nil, fmt.Errorf("list generations: %w", err)
+		return nil, rpc.Internalf("list generations: %w", err)
 	}
 
 	items := make([]*repository.SchemaGeneration, 0, len(generations))
@@ -558,12 +599,12 @@ func (a *SchemasService) GetExemplars(
 	}
 
 	if req.GenerationId == 0 {
-		return nil, twirp.RequiredArgumentError("generation_id")
+		return nil, rpc.RequiredArgument("generation_id")
 	}
 
 	exemplars, err := a.store.GetExemplars(ctx, req.GenerationId, req.Known)
 	if err != nil {
-		return nil, fmt.Errorf("get exemplars: %w", err)
+		return nil, rpc.Internalf("get exemplars: %w", err)
 	}
 
 	items := make([]*repository.Exemplar, 0, len(exemplars))
@@ -572,7 +613,7 @@ func (a *SchemasService) GetExemplars(
 		var doc newsdoc.Document
 
 		if uErr := json.Unmarshal(ex.Document, &doc); uErr != nil {
-			return nil, fmt.Errorf(
+			return nil, rpc.Internalf(
 				"unmarshal exemplar %q: %w", ex.Name, uErr)
 		}
 
@@ -635,7 +676,7 @@ func (a *SchemasService) GetDeprecations(
 
 	deprecations, err := a.store.GetDeprecations(ctx)
 	if err != nil {
-		return nil, twirp.InternalErrorf(
+		return nil, rpc.Internalf(
 			"list deprecations: %w", err)
 	}
 
@@ -660,7 +701,7 @@ func (a *SchemasService) UpdateDeprecation(
 	}
 
 	if req.Deprecation.Label == "" {
-		return nil, twirp.RequiredArgumentError("deprecation.label")
+		return nil, rpc.RequiredArgument("deprecation.label")
 	}
 
 	err = a.store.UpdateDeprecation(ctx, Deprecation{
@@ -668,7 +709,7 @@ func (a *SchemasService) UpdateDeprecation(
 		Enforced: req.Deprecation.Enforced,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("update deprecation: %w", err)
+		return nil, rpc.Internalf("update deprecation: %w", err)
 	}
 
 	return &repository.UpdateDeprecationResponse{}, nil

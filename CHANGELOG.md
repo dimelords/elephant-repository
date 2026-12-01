@@ -4,7 +4,69 @@ All notable changes to this project after v1.0.0 are documented here. The
 entries below are derived from release tags; see the linked PRs for full
 detail.
 
-## [v1.11.0] - Unreleased
+## [v1.12.0] - Unreleased
+
+Changes:
+
+- New RPC `Documents.BulkGetAssignmentInfo`: takes up to 200 assignment
+  UUIDs and returns, for each one found, the planning item it currently
+  belongs to, that planning item's event and the assignment's deliverables.
+  It answers from the assignment's own UUID what `BulkGetDeliverableInfo`
+  answers for a deliverable, so a client following an assignment that is
+  moved between planning items no longer has to carry the planning item
+  along or fall back to the index. The answer is checked as a read of the
+  planning item, with the caller's token, and an assignment in a planning
+  item the caller may not read is left out exactly like one that does not
+  exist. `doc_read_all` and `doc_admin` skip the check.
+
+## [v1.11.1] - 2026-11-19
+
+**Migrations:**
+
+- `029_restored_from.sql` adds the nullable columns `restored_from_record`
+  and `restored_from_nonce` to `document`. Run it before the deploy; it needs
+  no maintenance window. Adding nullable columns without a default rewrites
+  nothing, but it does take a brief `ACCESS EXCLUSIVE` lock on `document`, so
+  the migration sets a 5s `lock_timeout` rather than queue writes behind a
+  long running transaction. If it times out, run it again.
+- `030_bounded_collection_backfill.sql` sets `document_type.bounded_collection`
+  from the `bounded_collection` key of each type's configuration. Run it
+  before or after the deploy; it touches one row per configured type and
+  needs no maintenance window. Until it has run, `GetMatching` by type keeps
+  listing nothing for types that haven't been configured again since the
+  deploy.
+
+Changes:
+
+- Fixed `Documents.GetMatching` by type listing nothing for bounded
+  collection types. `Schemas.ConfigureType` stored the bounded collection
+  flag in the configuration but never in the column the listing filters on,
+  so the request was accepted and matched no documents. This has been so
+  since `GetMatching` was added.
+- Fixed `Documents.GetMatching` panicking, answered as `internal`, when it
+  had matches and `include_documents` was false.
+
+- New RPC `Documents.BulkCheckPermissions`: takes up to 200 document UUIDs
+  and a permission (`r`, `w`, `m` or `s`) and returns, in request order, the
+  UUIDs the caller holds that permission on, answered for the caller's own
+  subject and units. A UUID with no document is left out exactly like one the
+  caller may not use. Elevated scopes count as in `GetPermissions` —
+  `doc_read_all` and `doc_admin` for read, `doc_admin` for write — and a
+  caller holding one gets every requested UUID back without a lookup, missing
+  documents included. It takes the scopes `GetPermissions` takes, but not in
+  their document-restricted form. See the
+  [permission matrix](docs/permissions.md#documents).
+- A restored document says which generation it was restored from. Every
+  event a restore emits, `restore_finished` included, and `GetMeta` for the
+  restored document carry `restored_from_nonce`, the nonce of the deleted
+  generation, and `restored_from_delete_record_id`. Both are empty for
+  documents that weren't created by a restore, and for restores made before
+  this release, which recorded neither. `delete_record_id` is still set on
+  delete events only. See
+  [deletes, restores and purges](docs/architecture.md#deletes-restores-and-purges).
+- elephant-api bumped to v0.29.5.
+
+## [v1.11.0] - 2026-11-13
 
 **Behaviour change (document-restricted scopes):** `doc_read:<uuid>` and
 `doc_write:<uuid>` are now accepted as `doc_read` and `doc_write` restricted to
@@ -23,16 +85,39 @@ the socket's `GetDocuments` call now needs `doc_read`, `doc_read_all` or
 be enough, with only the ACLs filtering what the set showed. A client that
 authenticates the socket with an ordinary session token is unaffected.
 
+**Migrations:**
+
+- `028_listing_indexes.sql` adds the indexes `ListDocuments` pages through:
+  `document (type, uuid)`, `status_heads (type, name, uuid)` and
+  `workflow_state (type, checkpoint, uuid)`. Run it before the deploy; it
+  needs no maintenance window, since the indexes are built `CONCURRENTLY` and
+  don't block writes. It runs outside a transaction, so a failed build leaves
+  an `INVALID` index that `IF NOT EXISTS` then skips: drop it by hand
+  (`DROP INDEX CONCURRENTLY <name>`) before migrating again.
+
 Changes:
 
+- New RPC `Documents.ListDocuments`: a unary, keyset-paginated listing of the
+  documents of a type, optionally narrowed to those with a published status
+  head or at a workflow checkpoint, returning the selected or current version,
+  a `subset`, and optionally the meta. It needs `doc_read`, `doc_read_all` or
+  `doc_admin` and filters on read access. See
+  [document listing](docs/architecture.md#document-listing).
 - `doc_read:<uuid>` and `doc_write:<uuid>` restrict the document scopes to one
   document for the single-document methods, and are refused everywhere else.
   `Validate` and `Prune` count `doc_write:<uuid>` for the document supplied.
 - The websocket's `GetDocuments` checks the session's document read scope.
+- Attaching an upload whose object was never PUT to the asset bucket now fails
+  with `invalid_argument` instead of `internal`. The existence check looked for
+  `NoSuchKey`, which a HEAD request never returns, and the store's error was
+  then reported as internal anyway. (#647)
 - elephant-delegate can be trusted as a second token issuer, so the tokens its
   `NarrowToken` issues are accepted: set `DELEGATE_ISSUER`,
   `DELEGATE_JWKS_URL` and `DELEGATE_AUDIENCE=elephant-repository`. Tokens
   bound to a device key are refused. See [ops.md](docs/ops.md#security).
+- Dependency upgrades: Go to 1.27.4, elephantine to v0.32.0, pgx to v5.13.0,
+  go-sse to v0.12.0, eleconf to v1.2.0, revisorschemas to v1.6.1, ttab/mage to
+  v0.16.1, the AWS SDK suite, and golang.org/x/sync. (#649)
 
 ## [v1.10.0] - 2026-10-29
 

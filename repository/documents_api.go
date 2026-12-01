@@ -15,6 +15,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
 	rpcdoc "github.com/ttab/elephant-api/newsdoc"
 	"github.com/ttab/elephant-api/repository"
 	"github.com/ttab/elephant-repository/internal"
@@ -63,8 +64,15 @@ func NewDocumentsService(
 	docTypes *TypeConfigurations,
 	docCache BulkDocCache,
 	socketKey *ecdsa.PrivateKey,
+	metricsRegisterer prometheus.Registerer,
+	opts ...DocumentsServiceOption,
 ) (*DocumentsService, error) {
-	return &DocumentsService{
+	listing, err := newListingMetrics(metricsRegisterer)
+	if err != nil {
+		return nil, err
+	}
+
+	svc := DocumentsService{
 		socketKey:       socketKey,
 		store:           store,
 		sched:           sched,
@@ -74,7 +82,27 @@ func NewDocumentsService(
 		defaultLanguage: defaultLanguage,
 		docTypes:        docTypes,
 		docCache:        docCache,
-	}, nil
+		listing:         listing,
+		listMaxBytes:    DefaultListDocumentsMaxBytes,
+	}
+
+	for _, opt := range opts {
+		opt(&svc)
+	}
+
+	return &svc, nil
+}
+
+// DocumentsServiceOption configures a DocumentsService.
+type DocumentsServiceOption func(svc *DocumentsService)
+
+// WithListDocumentsMaxBytes sets the cap on the size of the document data
+// loaded for a ListDocuments page, which defaults to
+// DefaultListDocumentsMaxBytes.
+func WithListDocumentsMaxBytes(n int) DocumentsServiceOption {
+	return func(svc *DocumentsService) {
+		svc.listMaxBytes = n
+	}
 }
 
 // Interface guard.
@@ -90,6 +118,8 @@ type DocumentsService struct {
 	defaultLanguage string
 	docTypes        *TypeConfigurations
 	docCache        BulkDocCache
+	listing         *listingMetrics
+	listMaxBytes    int
 }
 
 // GetSocketToken implements repository.Documents.
@@ -235,10 +265,11 @@ func (a *DocumentsService) GetMatching(
 		}
 	}
 
-	var (
-		meta      map[uuid.UUID]*DocumentMeta
-		documents iter.Seq[BulkGetItem]
-	)
+	var meta map[uuid.UUID]*DocumentMeta
+
+	// Ranging over a nil iterator panics, so documents starts out empty
+	// and is only replaced when the documents were asked for.
+	documents := iter.Seq[BulkGetItem](func(func(BulkGetItem) bool) {})
 
 	grp, gCtx := errgroup.WithContext(ctx)
 
@@ -328,6 +359,12 @@ func DocumentMetaToRPC(meta *DocumentMeta) *repository.DocumentMeta {
 		MainDocument:       meta.MainDocument,
 		WorkflowState:      meta.WorkflowState,
 		WorkflowCheckpoint: meta.WorkflowCheckpoint,
+
+		RestoredFromDeleteRecordId: meta.RestoredFromRecord,
+	}
+
+	if meta.RestoredFromNonce != nil {
+		resp.RestoredFromNonce = meta.RestoredFromNonce.String()
 	}
 
 	for name, head := range meta.Statuses {
@@ -490,6 +527,110 @@ func (a *DocumentsService) BulkGetDeliverableInfo(
 
 		if info.AssignmentUUID != nil {
 			item.AssignmentUuid = info.AssignmentUUID.String()
+		}
+
+		if info.EventUUID != nil {
+			item.EventUuid = info.EventUUID.String()
+		}
+
+		res.Items = append(res.Items, item)
+	}
+
+	return &res, nil
+}
+
+// BulkGetAssignmentInfo implements repository.Documents.
+func (a *DocumentsService) BulkGetAssignmentInfo(
+	ctx context.Context, req *repository.BulkGetAssignmentInfoRequest,
+) (*repository.BulkGetAssignmentInfoResponse, error) {
+	auth, err := RequireAnyScope(ctx,
+		ScopeDocumentRead, ScopeDocumentReadAll, ScopeDocumentAdmin,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(req.Uuids) == 0 {
+		return nil, rpc.RequiredArgument("uuids")
+	}
+
+	if len(req.Uuids) > 200 {
+		return nil, rpc.InvalidArgument("uuids",
+			"limited to 200 assignments")
+	}
+
+	uuids := make([]uuid.UUID, len(req.Uuids))
+
+	for i, raw := range req.Uuids {
+		id, err := uuid.Parse(raw)
+		if err != nil {
+			return nil, rpc.Errorf(connect.CodeInvalidArgument,
+				"uuids: the %dnth UUID is invalid: %v", i, err)
+		}
+
+		uuids[i] = id
+	}
+
+	infos, err := a.store.BulkGetAssignmentInfo(ctx, uuids)
+	if err != nil {
+		return nil, rpc.Internalf("load assignment info: %v", err)
+	}
+
+	// The caller doesn't name the planning items, so reading one is
+	// checked after the lookup has found it. An assignment in a planning
+	// item the caller may not read is left out like a missing one.
+	aclBypass := auth.Claims.HasAnyScope(
+		ScopeDocumentReadAll, ScopeDocumentAdmin)
+
+	if !aclBypass && len(infos) > 0 {
+		planning := make([]uuid.UUID, 0, len(infos))
+		seen := make(map[uuid.UUID]bool, len(infos))
+
+		for _, info := range infos {
+			if seen[info.PlanningUUID] {
+				continue
+			}
+
+			seen[info.PlanningUUID] = true
+
+			planning = append(planning, info.PlanningUUID)
+		}
+
+		ident := append([]string{auth.Claims.Subject}, auth.Claims.Units...)
+
+		permitted, err := a.store.BulkCheckPermissions(ctx,
+			BulkCheckPermissionRequest{
+				UUIDs:       planning,
+				GranteeURIs: ident,
+				Permissions: []Permission{ReadPermission},
+			})
+		if err != nil {
+			return nil, rpc.Internalf("check ACL access: %v", err)
+		}
+
+		readable := make(map[uuid.UUID]bool, len(permitted))
+
+		for _, id := range permitted {
+			readable[id] = true
+		}
+
+		infos = slices.DeleteFunc(infos, func(info AssignmentInfo) bool {
+			return !readable[info.PlanningUUID]
+		})
+	}
+
+	res := repository.BulkGetAssignmentInfoResponse{
+		Items: make([]*repository.AssignmentInfo, 0, len(infos)),
+	}
+
+	for _, info := range infos {
+		item := &repository.AssignmentInfo{
+			Uuid:         info.UUID.String(),
+			PlanningUuid: info.PlanningUUID.String(),
+		}
+
+		for _, d := range info.Deliverables {
+			item.DeliverableUuids = append(item.DeliverableUuids, d.String())
 		}
 
 		if info.EventUUID != nil {
@@ -808,6 +949,121 @@ func (a *DocumentsService) GetPermissions(
 	}
 
 	return &resp, nil
+}
+
+// bulkCheckPermissionsLimit is the most documents a BulkCheckPermissions
+// request may name.
+const bulkCheckPermissionsLimit = 200
+
+// BulkCheckPermissions returns the requested documents that the caller holds a
+// permission on.
+func (a *DocumentsService) BulkCheckPermissions(
+	ctx context.Context, req *repository.BulkCheckPermissionsRequest,
+) (*repository.BulkCheckPermissionsResponse, error) {
+	// The scopes GetPermissions takes, matched exactly: a scope restricted
+	// to one document cannot cover a batch.
+	auth, err := RequireAnyScope(ctx,
+		ScopeDocumentRead, ScopeDocumentReadAll,
+		ScopeDocumentWrite, ScopeDocumentDelete,
+		ScopeDocumentAdmin,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	if req.Permission == "" {
+		return nil, rpc.RequiredArgument("permission")
+	}
+
+	permission := Permission(req.Permission)
+	if !IsValidPermission(permission) {
+		return nil, rpc.InvalidArgument("permission",
+			"must be one of \"r\", \"w\", \"m\" or \"s\"")
+	}
+
+	if len(req.Uuids) == 0 {
+		return nil, rpc.RequiredArgument("uuids")
+	}
+
+	if len(req.Uuids) > bulkCheckPermissionsLimit {
+		return nil, rpc.InvalidArgument("uuids", fmt.Sprintf(
+			"limited to %d documents", bulkCheckPermissionsLimit))
+	}
+
+	uuids := make([]uuid.UUID, 0, len(req.Uuids))
+	seen := make(map[uuid.UUID]bool, len(req.Uuids))
+
+	for i, raw := range req.Uuids {
+		id, err := uuid.Parse(raw)
+		if err != nil {
+			return nil, rpc.Errorf(connect.CodeInvalidArgument,
+				"uuids: the UUID at index %d is invalid: %v", i, err)
+		}
+
+		if seen[id] {
+			continue
+		}
+
+		seen[id] = true
+
+		uuids = append(uuids, id)
+	}
+
+	// Elevated scopes grant the permission without a lookup, exactly as
+	// in GetPermissions, so missing documents are included too.
+	elevated := map[Permission][]string{
+		ReadPermission:  {ScopeDocumentReadAll, ScopeDocumentAdmin},
+		WritePermission: {ScopeDocumentAdmin},
+	}
+
+	if auth.Claims.HasAnyScope(elevated[permission]...) {
+		return &repository.BulkCheckPermissionsResponse{
+			Uuids: uuidStrings(uuids),
+		}, nil
+	}
+
+	permitted, err := a.store.BulkCheckPermissions(ctx,
+		BulkCheckPermissionRequest{
+			UUIDs: uuids,
+			GranteeURIs: append([]string{
+				auth.Claims.Subject,
+			}, auth.Claims.Units...),
+			Permissions: []Permission{permission},
+		})
+	if err != nil {
+		return nil, rpc.Internalf("check ACL access: %v", err)
+	}
+
+	// The store returns a row per matching ACL entry, in no particular
+	// order, so filter the request instead to keep its order and drop
+	// duplicates.
+	allowed := make(map[uuid.UUID]bool, len(permitted))
+
+	for _, id := range permitted {
+		allowed[id] = true
+	}
+
+	result := make([]uuid.UUID, 0, len(allowed))
+
+	for _, id := range uuids {
+		if allowed[id] {
+			result = append(result, id)
+		}
+	}
+
+	return &repository.BulkCheckPermissionsResponse{
+		Uuids: uuidStrings(result),
+	}, nil
+}
+
+func uuidStrings(ids []uuid.UUID) []string {
+	s := make([]string, len(ids))
+
+	for i := range ids {
+		s[i] = ids[i].String()
+	}
+
+	return s
 }
 
 func aclPermissions(sub string, acl []ACLEntry) []Permission {
@@ -1138,6 +1394,12 @@ func EventToRPC(evt Event) *repository.EventlogItem {
 		mainDoc = evt.MainDocument.String()
 	}
 
+	var restoredFrom string
+
+	if evt.RestoredFromNonce != nil {
+		restoredFrom = evt.RestoredFromNonce.String()
+	}
+
 	return &repository.EventlogItem{
 		Id:                 evt.ID,
 		Event:              string(evt.Event),
@@ -1163,6 +1425,9 @@ func EventToRPC(evt Event) *repository.EventlogItem {
 		Timespans:          TimespanTuplesToRPC(evt.Timespans),
 		Labels:             evt.Labels,
 		SchemaGeneration:   evt.SchemaGeneration,
+
+		RestoredFromDeleteRecordId: evt.RestoredFromRecord,
+		RestoredFromNonce:          restoredFrom,
 	}
 }
 

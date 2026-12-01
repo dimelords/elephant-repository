@@ -361,6 +361,17 @@ announced on the eventlog, and replays versions and statuses from the delete
 manifest. Every resulting event carries `system_state = restoring` so
 processors can ignore them, and a `restore_finished` event marks the end.
 
+A restore mints a new nonce, so the restored document is a new generation, and
+it records which generation it brought back: the placeholder row stores the
+delete record ID and the deleted generation's nonce in `restored_from_record`
+and `restored_from_nonce`. Every event the restore emits, `restore_finished`
+included, carries them as `restored_from_delete_record_id` and
+`restored_from_nonce`, and `GetMeta` returns them for as long as the generation
+lives. A service that keeps state per generation uses them to tell a restore
+from a new document reusing the UUID. Both are empty for a generation that
+wasn't created by a restore, and for restores made before v1.11.1, which
+recorded neither and aren't backfilled.
+
 A purge removes the archived objects and clears the version, ACL and status
 head data from the delete record. What survives is the audit trail: UUID, URI,
 type, who deleted it and when, and when it was purged.
@@ -512,7 +523,14 @@ gets derived from a document on write:
   documents are keyed on the full name — so `Schemas.GetDocumentTypes` lists
   the variants of a declared type alongside it. It is the only place they are
   listed: nothing declares a variant in a schema.
-* **Bounded collection** marks types whose membership is enumerable.
+* **Bounded collection** marks types whose membership is enumerable, which
+  is what lets `Documents.GetMatching` list a type without a timespan. The
+  flag is stored twice on `document_type`: in the `configuration` JSON, which
+  the in-memory configuration `GetMatching` checks is loaded from, and in the
+  `bounded_collection` column, which the listing query filters on.
+  `ConfigureType` writes both. Before v1.11.1 it wrote only the JSON, so a
+  bounded type was accepted by `GetMatching` and listed nothing;
+  `schema/030_bounded_collection_backfill.sql` brought existing rows in line.
 
 Reloaded immediately on `NOTIFY type_configured`, **with a five-minute timer
 added behind it**. The timer is recent, and the history is worth knowing: this
@@ -584,6 +602,74 @@ A `MetricCalculator` can compute measurements during the write transaction.
 Write access can be narrowed to a single kind with the subscope
 `metrics_write:<kind>`.
 
+### Document listing
+
+`Documents.ListDocuments` pages through a whole set of documents, for services
+that keep derived state built from one — elephant-spell's whitelist of persons,
+organisations and places, for example. The client reads the eventlog head,
+pages through the listing until the cursor is exhausted, then tails the
+eventlog from that head. An event reaches the eventlog only after its
+transaction has committed, so everything at or below the head is visible to
+every page read afterwards and the pages need no shared snapshot.
+
+A request carries one or more selectors, each one of:
+
+* `{type}` — every document of the type, driven by `document (type, uuid)`.
+* `{type, status}` — the documents whose head for the status points at a
+  version, driven by `status_heads (type, name, uuid)` with `version > 0`.
+* `{type, workflow_checkpoint}` — the documents whose last reached checkpoint
+  is the given one, driven by `workflow_state (type, checkpoint, uuid)`.
+
+The three indexes were added by migration `028_listing_indexes.sql`. Every
+path filters `document.system_state IS NULL`, so a `deleting` or `restoring`
+placeholder is never listed. Status and checkpoint in one selector is
+`invalid_argument`.
+
+The version mode is `selected` (the default) or `current`. `selected` returns
+the version the status head points at; for a checkpoint selector that is the
+head named by the checkpoint, joined on `(uuid, name = checkpoint)` with
+`version > 0`, and for a bare `{type}` the current version. The checkpoint
+path deliberately does not read `workflow_state.document_version`,
+`status_name` or `status_id`: a version-only update that resets the step
+rewrites the row with a NULL status reference and the new version. `current`
+always returns `document.current_version` and changes which version is
+returned, never which documents are listed.
+
+**An unpublished head leaves the document out completely, in both modes.** A
+status head with version `-1` fails `version > 0`, so the document is not
+returned with an empty body, and not with its current version either. A type's
+negative checkpoint (such as `unpublished`) has no status head and no version
+to select, so selecting it with `selected` is `invalid_argument`, recognised
+from the in-memory workflow configuration; with `current` it lists the
+documents at that checkpoint. Any other checkpoint name is not validated and
+matches what `workflow_state` holds, usually nothing.
+
+Pages are keyset-paginated on `uuid`. The cursor is opaque and encodes the
+index of the selector being worked through and the UUID to resume from;
+selectors are worked through in request order and a page fills across selector
+boundaries, so a document matching two selectors is returned twice, each item
+naming the selector it matched. A page ends when `limit` rows (default 100,
+capped at 500) have been scanned, or when the next document would take the
+document data loaded for the page past 4 MiB
+(`DefaultListDocumentsMaxBytes`); a page always holds at least one document.
+Rows the caller cannot read count against the limit, so a page can be short
+while the listing goes on: only an empty `next` ends it.
+
+Each page is one index range scan plus primary-key lookups as a single
+statement on the bouncer pool, then document data loaded by `(uuid, version)`
+with `BulkGetDocumentData` in chunks of 50, so that a page cut by the byte cap
+does not load much more than it returns. No transaction or cursor is held
+between pages. `subset` extracts values in Go as `BulkGet` does; it shrinks the
+response, not the read. `include_meta` adds `BulkGetDocumentMeta`'s four
+lookups per page, and the meta describes the document as it is now, not the
+returned version. A bare `{type}` selector can crawl a whole type, including
+`core/article`; that is accepted as load the caller chooses.
+
+The method takes the read scopes `BulkGet` does and checks per-document read
+access the same way: callers without `doc_read_all` or `doc_admin` get
+`BulkCheckPermissions` run on each batch of listed rows, and documents they
+cannot read are skipped. See [permissions.md](permissions.md#documents).
+
 ## The RPC API and scopes
 
 Four services, each mounted twice. The service definitions live in
@@ -592,7 +678,7 @@ not in this repository.
 
 | Service | Settles |
 |---|---|
-| `Documents` | Document CRUD, versions, statuses, ACLs, locks, uploads, eventlog reads, delete/restore/purge |
+| `Documents` | Document CRUD, versions, statuses, ACLs, locks, uploads, listing, eventlog reads, delete/restore/purge |
 | `Schemas` | Schema and generation registration and activation, meta types, type configuration, deprecations |
 | `Workflows` | Statuses, status rules, per-type workflows |
 | `Metrics` | Document metric kinds and values |
@@ -841,7 +927,7 @@ matter, but the suffix has to be a UUID in its standard hyphenated form: a
 malformed suffix, or the URN, braced or unhyphenated forms, grants nothing.
 Every other method matches scopes exactly and so refuses a restricted one,
 including those that name a single document in a list (`BulkGet`,
-`BulkUpdate`), the listings, the eventlog, the socket token and the websocket's
+`BulkUpdate`, `BulkCheckPermissions`), the listings, the eventlog, the socket token and the websocket's
 document sets. `RequireDocumentScope` in `repository/permissions.go` is the
 check; [permissions.md](permissions.md#documents) says which methods use it.
 
@@ -860,7 +946,8 @@ The shape:
 
 * `document` is one row per document, carrying `current_version`, `updated`,
   `updater_uri`, `nonce`, `system_state`, the derived `time` multirange and
-  `labels` array, and `main_doc` for meta documents. The `nonce` identifies the
+  `labels` array, `main_doc` for meta documents, and `restored_from_record`
+  and `restored_from_nonce` for a generation created by a restore. The `nonce` identifies the
   document's *generation* — the run of versions between a create (or a
   recreate) and a delete — so version 1 of a recreated document can be told
   apart from version 1 of the sequence it replaced; it travels on the eventlog

@@ -138,6 +138,54 @@ func (q *Queries) BulkCheckPermissions(ctx context.Context, arg BulkCheckPermiss
 	return items, nil
 }
 
+const bulkGetAssignmentInfo = `-- name: BulkGetAssignmentInfo :many
+SELECT pa.uuid AS assignment_uuid,
+       pa.planning_item AS planning_uuid,
+       pi.event AS event_uuid,
+       ARRAY(
+         SELECT pd.document
+         FROM planning_deliverable pd
+         WHERE pd.assignment = pa.uuid
+         ORDER BY pd.document
+       )::uuid[] AS deliverable_uuids
+FROM planning_assignment pa
+     JOIN planning_item pi
+          ON pa.planning_item = pi.uuid
+WHERE pa.uuid = ANY($1::uuid[])
+`
+
+type BulkGetAssignmentInfoRow struct {
+	AssignmentUuid   uuid.UUID
+	PlanningUuid     uuid.UUID
+	EventUuid        pgtype.UUID
+	DeliverableUuids []uuid.UUID
+}
+
+func (q *Queries) BulkGetAssignmentInfo(ctx context.Context, uuids []uuid.UUID) ([]BulkGetAssignmentInfoRow, error) {
+	rows, err := q.db.Query(ctx, bulkGetAssignmentInfo, uuids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []BulkGetAssignmentInfoRow
+	for rows.Next() {
+		var i BulkGetAssignmentInfoRow
+		if err := rows.Scan(
+			&i.AssignmentUuid,
+			&i.PlanningUuid,
+			&i.EventUuid,
+			&i.DeliverableUuids,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const bulkGetAttachments = `-- name: BulkGetAttachments :many
 SELECT document, name, version FROM attached_object_current
 WHERE document = ANY($1::uuid[])
@@ -294,7 +342,9 @@ func (q *Queries) BulkGetDocumentData(ctx context.Context, arg BulkGetDocumentDa
 const bulkGetDocumentInfo = `-- name: BulkGetDocumentInfo :many
 SELECT
         d.uuid, d.type, d.uri, d.created, d.creator_uri, d.updated, d.updater_uri, d.current_version,
-        d.system_state, d.main_doc, d.nonce, l.uuid as lock_uuid, l.uri as lock_uri,
+        d.system_state, d.main_doc, d.nonce,
+        d.restored_from_record, d.restored_from_nonce,
+        l.uuid as lock_uuid, l.uri as lock_uri,
         l.created as lock_created, l.expires as lock_expires, l.app as lock_app,
         l.comment as lock_comment, l.token as lock_token,
         l.exclusivity as lock_exclusivity,
@@ -322,6 +372,8 @@ type BulkGetDocumentInfoRow struct {
 	SystemState        pgtype.Text
 	MainDoc            pgtype.UUID
 	Nonce              uuid.UUID
+	RestoredFromRecord pgtype.Int8
+	RestoredFromNonce  pgtype.UUID
 	LockUuid           pgtype.UUID
 	LockUri            pgtype.Text
 	LockCreated        pgtype.Timestamptz
@@ -355,6 +407,8 @@ func (q *Queries) BulkGetDocumentInfo(ctx context.Context, arg BulkGetDocumentIn
 			&i.SystemState,
 			&i.MainDoc,
 			&i.Nonce,
+			&i.RestoredFromRecord,
+			&i.RestoredFromNonce,
 			&i.LockUuid,
 			&i.LockUri,
 			&i.LockCreated,
@@ -1585,7 +1639,7 @@ func (q *Queries) GetDelayedScheduledCount(ctx context.Context, arg GetDelayedSc
 const getDeleteRecordForUpdate = `-- name: GetDeleteRecordForUpdate :one
 SELECT id, uuid, uri, type, version, created, creator_uri, meta,
        main_doc, language, meta_doc_record, heads, finalised, purged,
-       attachments
+       attachments, nonce
 FROM delete_record
 WHERE id = $1 AND uuid = $2
 FOR UPDATE
@@ -1612,6 +1666,7 @@ type GetDeleteRecordForUpdateRow struct {
 	Finalised     pgtype.Timestamptz
 	Purged        pgtype.Timestamptz
 	Attachments   []AttachedObject
+	Nonce         uuid.UUID
 }
 
 func (q *Queries) GetDeleteRecordForUpdate(ctx context.Context, arg GetDeleteRecordForUpdateParams) (GetDeleteRecordForUpdateRow, error) {
@@ -1633,6 +1688,7 @@ func (q *Queries) GetDeleteRecordForUpdate(ctx context.Context, arg GetDeleteRec
 		&i.Finalised,
 		&i.Purged,
 		&i.Attachments,
+		&i.Nonce,
 	)
 	return i, err
 }
@@ -1991,7 +2047,9 @@ func (q *Queries) GetDocumentHeads(ctx context.Context, argUuid uuid.UUID) ([]Ge
 const getDocumentInfo = `-- name: GetDocumentInfo :one
 SELECT
         d.uuid, d.type, d.uri, d.created, d.creator_uri, d.updated, d.updater_uri, d.current_version,
-        d.system_state, d.main_doc, d.nonce, l.uuid as lock_uuid, l.uri as lock_uri,
+        d.system_state, d.main_doc, d.nonce,
+        d.restored_from_record, d.restored_from_nonce,
+        l.uuid as lock_uuid, l.uri as lock_uri,
         l.created as lock_created, l.expires as lock_expires, l.app as lock_app,
         l.comment as lock_comment, l.token as lock_token,
         l.exclusivity as lock_exclusivity,
@@ -2019,6 +2077,8 @@ type GetDocumentInfoRow struct {
 	SystemState        pgtype.Text
 	MainDoc            pgtype.UUID
 	Nonce              uuid.UUID
+	RestoredFromRecord pgtype.Int8
+	RestoredFromNonce  pgtype.UUID
 	LockUuid           pgtype.UUID
 	LockUri            pgtype.Text
 	LockCreated        pgtype.Timestamptz
@@ -2046,6 +2106,8 @@ func (q *Queries) GetDocumentInfo(ctx context.Context, arg GetDocumentInfoParams
 		&i.SystemState,
 		&i.MainDoc,
 		&i.Nonce,
+		&i.RestoredFromRecord,
+		&i.RestoredFromNonce,
 		&i.LockUuid,
 		&i.LockUri,
 		&i.LockCreated,
@@ -3020,7 +3082,8 @@ func (q *Queries) GetNextPurgeRequest(ctx context.Context) (GetNextPurgeRequestR
 }
 
 const getNextRestoreRequest = `-- name: GetNextRestoreRequest :one
-SELECT r.id, r.uuid, d.nonce, r.delete_record_id, r.created, r.creator, r.spec
+SELECT r.id, r.uuid, d.nonce, dr.nonce AS restored_from_nonce,
+       r.delete_record_id, r.created, r.creator, r.spec
 FROM restore_request AS r
      INNER JOIN delete_record AS dr
            ON dr.id = r.delete_record_id
@@ -3033,13 +3096,14 @@ LIMIT 1
 `
 
 type GetNextRestoreRequestRow struct {
-	ID             int64
-	UUID           uuid.UUID
-	Nonce          uuid.UUID
-	DeleteRecordID int64
-	Created        pgtype.Timestamptz
-	Creator        string
-	Spec           []byte
+	ID                int64
+	UUID              uuid.UUID
+	Nonce             uuid.UUID
+	RestoredFromNonce uuid.UUID
+	DeleteRecordID    int64
+	Created           pgtype.Timestamptz
+	Creator           string
+	Spec              []byte
 }
 
 func (q *Queries) GetNextRestoreRequest(ctx context.Context) (GetNextRestoreRequestRow, error) {
@@ -3049,6 +3113,7 @@ func (q *Queries) GetNextRestoreRequest(ctx context.Context) (GetNextRestoreRequ
 		&i.ID,
 		&i.UUID,
 		&i.Nonce,
+		&i.RestoredFromNonce,
 		&i.DeleteRecordID,
 		&i.Created,
 		&i.Creator,
@@ -4175,25 +4240,29 @@ const insertDocument = `-- name: InsertDocument :exec
 INSERT INTO document(
        uuid, uri, type,
        created, creator_uri, updated, updater_uri, current_version,
-       main_doc, language, system_state, nonce
+       main_doc, language, system_state, nonce,
+       restored_from_record, restored_from_nonce
 ) VALUES (
        $1, $2, $3,
        $4, $5, $4, $5, $6,
-       $7, $8, $9, $10
+       $7, $8, $9, $10,
+       $11, $12
 )
 `
 
 type InsertDocumentParams struct {
-	UUID        uuid.UUID
-	URI         string
-	Type        string
-	Created     pgtype.Timestamptz
-	CreatorUri  string
-	Version     int64
-	MainDoc     pgtype.UUID
-	Language    pgtype.Text
-	SystemState pgtype.Text
-	Nonce       uuid.UUID
+	UUID               uuid.UUID
+	URI                string
+	Type               string
+	Created            pgtype.Timestamptz
+	CreatorUri         string
+	Version            int64
+	MainDoc            pgtype.UUID
+	Language           pgtype.Text
+	SystemState        pgtype.Text
+	Nonce              uuid.UUID
+	RestoredFromRecord pgtype.Int8
+	RestoredFromNonce  pgtype.UUID
 }
 
 func (q *Queries) InsertDocument(ctx context.Context, arg InsertDocumentParams) error {
@@ -4208,6 +4277,8 @@ func (q *Queries) InsertDocument(ctx context.Context, arg InsertDocumentParams) 
 		arg.Language,
 		arg.SystemState,
 		arg.Nonce,
+		arg.RestoredFromRecord,
+		arg.RestoredFromNonce,
 	)
 	return err
 }
@@ -4584,6 +4655,153 @@ func (q *Queries) ListDeleteRecords(ctx context.Context, arg ListDeleteRecordsPa
 			&i.Purged,
 			&i.Attachments,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listDocumentsByCheckpoint = `-- name: ListDocumentsByCheckpoint :many
+SELECT w.uuid, COALESCE(h.version, 0)::bigint AS status_version,
+       d.current_version
+FROM workflow_state AS w
+     INNER JOIN document AS d ON d.uuid = w.uuid
+     LEFT JOIN status_heads AS h ON h.uuid = w.uuid AND h.name = w.checkpoint
+WHERE w.type = $1
+      AND w.checkpoint = $2
+      AND w.uuid >= $3
+      AND d.system_state IS NULL
+      AND (NOT $4::bool OR h.version > 0)
+ORDER BY w.uuid
+LIMIT $5::bigint
+`
+
+type ListDocumentsByCheckpointParams struct {
+	Type        string
+	Checkpoint  string
+	FromUuid    uuid.UUID
+	RequireHead bool
+	RowLimit    int64
+}
+
+type ListDocumentsByCheckpointRow struct {
+	UUID           uuid.UUID
+	StatusVersion  int64
+	CurrentVersion int64
+}
+
+func (q *Queries) ListDocumentsByCheckpoint(ctx context.Context, arg ListDocumentsByCheckpointParams) ([]ListDocumentsByCheckpointRow, error) {
+	rows, err := q.db.Query(ctx, listDocumentsByCheckpoint,
+		arg.Type,
+		arg.Checkpoint,
+		arg.FromUuid,
+		arg.RequireHead,
+		arg.RowLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListDocumentsByCheckpointRow
+	for rows.Next() {
+		var i ListDocumentsByCheckpointRow
+		if err := rows.Scan(&i.UUID, &i.StatusVersion, &i.CurrentVersion); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listDocumentsByStatus = `-- name: ListDocumentsByStatus :many
+SELECT h.uuid, h.version::bigint AS status_version, d.current_version
+FROM status_heads AS h
+     INNER JOIN document AS d ON d.uuid = h.uuid
+WHERE h.type = $1::text
+      AND h.name = $2
+      AND h.uuid >= $3
+      AND h.version > 0
+      AND d.system_state IS NULL
+ORDER BY h.uuid
+LIMIT $4::bigint
+`
+
+type ListDocumentsByStatusParams struct {
+	Type     string
+	Status   string
+	FromUuid uuid.UUID
+	RowLimit int64
+}
+
+type ListDocumentsByStatusRow struct {
+	UUID           uuid.UUID
+	StatusVersion  int64
+	CurrentVersion int64
+}
+
+func (q *Queries) ListDocumentsByStatus(ctx context.Context, arg ListDocumentsByStatusParams) ([]ListDocumentsByStatusRow, error) {
+	rows, err := q.db.Query(ctx, listDocumentsByStatus,
+		arg.Type,
+		arg.Status,
+		arg.FromUuid,
+		arg.RowLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListDocumentsByStatusRow
+	for rows.Next() {
+		var i ListDocumentsByStatusRow
+		if err := rows.Scan(&i.UUID, &i.StatusVersion, &i.CurrentVersion); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listDocumentsByType = `-- name: ListDocumentsByType :many
+SELECT d.uuid, d.current_version
+FROM document AS d
+WHERE d.type = $1
+      AND d.uuid >= $2
+      AND d.system_state IS NULL
+ORDER BY d.uuid
+LIMIT $3::bigint
+`
+
+type ListDocumentsByTypeParams struct {
+	Type     string
+	FromUuid uuid.UUID
+	RowLimit int64
+}
+
+type ListDocumentsByTypeRow struct {
+	UUID           uuid.UUID
+	CurrentVersion int64
+}
+
+func (q *Queries) ListDocumentsByType(ctx context.Context, arg ListDocumentsByTypeParams) ([]ListDocumentsByTypeRow, error) {
+	rows, err := q.db.Query(ctx, listDocumentsByType, arg.Type, arg.FromUuid, arg.RowLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListDocumentsByTypeRow
+	for rows.Next() {
+		var i ListDocumentsByTypeRow
+		if err := rows.Scan(&i.UUID, &i.CurrentVersion); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

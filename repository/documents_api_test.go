@@ -3214,3 +3214,373 @@ func TestIntegrationBulkGetSubset(t *testing.T) {
 		test.IsRPCError(t, err, connect.CodeInvalidArgument)
 	})
 }
+
+func TestIntegrationBulkCheckPermissions(t *testing.T) {
+	if testing.Short() {
+		t.SkipNow()
+	}
+
+	logger := slog.New(test.NewLogHandler(t, slog.LevelInfo))
+	ctx := t.Context()
+	tc := testingAPIServer(t, logger, testingServerOptions{})
+
+	owner := tc.DocumentsClient(t,
+		itest.StandardClaims(t, "doc_read doc_write"))
+
+	otherClaims := itest.StandardClaims(t, "doc_read", "unit://some/group")
+	otherClaims.Subject = "user://test/other-user"
+
+	other := tc.DocumentsClient(t, otherClaims)
+
+	readAllClaims := itest.StandardClaims(t, "doc_read_all")
+	readAllClaims.Subject = "user://test/read-all-user"
+
+	readAll := tc.DocumentsClient(t, readAllClaims)
+
+	const (
+		privateUUID = "6c2ff3c7-0a1f-4f4f-9b0e-8c1f1b9a0a01"
+		sharedUUID  = "6c2ff3c7-0a1f-4f4f-9b0e-8c1f1b9a0a02"
+		unitUUID    = "6c2ff3c7-0a1f-4f4f-9b0e-8c1f1b9a0a03"
+		missingUUID = "6c2ff3c7-0a1f-4f4f-9b0e-8c1f1b9a0a04"
+	)
+
+	create := func(id string, acl ...*repository.ACLEntry) {
+		t.Helper()
+
+		_, err := owner.Update(ctx, &repository.UpdateRequest{
+			Uuid:     id,
+			Document: baseDocument(id, "article://test/"+id),
+			Acl:      acl,
+		})
+		test.Mustf(t, err, "create document %s", id)
+	}
+
+	create(privateUUID)
+	create(sharedUUID, &repository.ACLEntry{
+		Uri:         otherClaims.Subject,
+		Permissions: []string{"r"},
+	})
+	// Granted both to the subject and to its unit, so that the store
+	// returns the document twice.
+	create(unitUUID,
+		&repository.ACLEntry{
+			Uri:         "unit://some/group",
+			Permissions: []string{"r", "w"},
+		},
+		&repository.ACLEntry{
+			Uri:         otherClaims.Subject,
+			Permissions: []string{"r"},
+		},
+	)
+
+	all := []string{missingUUID, unitUUID, sharedUUID, privateUUID}
+
+	check := func(
+		t *testing.T, client repository.Documents,
+		permission string, want []string,
+	) {
+		t.Helper()
+
+		res, err := client.BulkCheckPermissions(ctx,
+			&repository.BulkCheckPermissionsRequest{
+				Uuids:      all,
+				Permission: permission,
+			})
+		test.Mustf(t, err, "check %q permissions", permission)
+
+		test.EqualMessagef(t,
+			&repository.BulkCheckPermissionsResponse{Uuids: want},
+			res, "expected the permitted documents in request order")
+	}
+
+	t.Run("Owner", func(t *testing.T) {
+		// An explicit ACL replaces the default one, so the creator
+		// only holds the document created without one.
+		check(t, owner, "r", []string{privateUUID})
+		check(t, owner, "w", []string{privateUUID})
+	})
+
+	t.Run("SubjectAndUnits", func(t *testing.T) {
+		check(t, other, "r", []string{unitUUID, sharedUUID})
+		check(t, other, "w", []string{unitUUID})
+		check(t, other, "s", []string{})
+	})
+
+	t.Run("ElevatedScope", func(t *testing.T) {
+		// Read is granted by the scope without a lookup, so the
+		// missing document comes back too.
+		check(t, readAll, "r", all)
+		// doc_read_all doesn't elevate write.
+		check(t, readAll, "w", []string{})
+	})
+
+	t.Run("Duplicates", func(t *testing.T) {
+		res, err := other.BulkCheckPermissions(ctx,
+			&repository.BulkCheckPermissionsRequest{
+				Uuids:      []string{sharedUUID, sharedUUID},
+				Permission: "r",
+			})
+		test.Mustf(t, err, "check permissions")
+
+		test.EqualMessagef(t,
+			&repository.BulkCheckPermissionsResponse{
+				Uuids: []string{sharedUUID},
+			},
+			res, "expected duplicates to be collapsed")
+	})
+
+	t.Run("InvalidRequests", func(t *testing.T) {
+		tooMany := make([]string, 201)
+		for i := range tooMany {
+			tooMany[i] = uuid.NewString()
+		}
+
+		cases := map[string]*repository.BulkCheckPermissionsRequest{
+			"no permission": {Uuids: all},
+			"bad permission": {
+				Uuids: all, Permission: "x",
+			},
+			"no uuids": {Permission: "r"},
+			"bad uuid": {Uuids: []string{"nope"}, Permission: "r"},
+			"too many": {Uuids: tooMany, Permission: "r"},
+		}
+
+		for name, req := range cases {
+			t.Run(name, func(t *testing.T) {
+				_, err := owner.BulkCheckPermissions(ctx, req)
+				test.IsRPCError(t, err, connect.CodeInvalidArgument)
+			})
+		}
+	})
+
+	t.Run("RestrictedScope", func(t *testing.T) {
+		restricted := tc.DocumentsClient(t, itest.StandardClaims(t,
+			"doc_read:"+sharedUUID))
+
+		_, err := restricted.BulkCheckPermissions(ctx,
+			&repository.BulkCheckPermissionsRequest{
+				Uuids:      []string{sharedUUID},
+				Permission: "r",
+			})
+		test.IsRPCError(t, err, connect.CodePermissionDenied)
+	})
+}
+
+func TestIntegrationBulkGetAssignmentInfo(t *testing.T) {
+	if testing.Short() {
+		t.SkipNow()
+	}
+
+	logger := slog.New(test.NewLogHandler(t, slog.LevelInfo))
+	ctx := t.Context()
+	tc := testingAPIServer(t, logger, testingServerOptions{})
+
+	ownerClaims := itest.StandardClaims(t, "doc_read doc_write")
+
+	owner := tc.DocumentsClient(t, ownerClaims)
+
+	otherClaims := itest.StandardClaims(t, "doc_read")
+	otherClaims.Subject = "user://test/other-user"
+
+	other := tc.DocumentsClient(t, otherClaims)
+
+	readAllClaims := itest.StandardClaims(t, "doc_read_all")
+	readAllClaims.Subject = "user://test/read-all-user"
+
+	readAll := tc.DocumentsClient(t, readAllClaims)
+
+	const (
+		planningA   = "2b0b1c55-6f0e-4d7a-9b51-3d6a1f0c0a01"
+		planningB   = "2b0b1c55-6f0e-4d7a-9b51-3d6a1f0c0a02"
+		assignment  = "2b0b1c55-6f0e-4d7a-9b51-3d6a1f0c0b01"
+		privateTask = "2b0b1c55-6f0e-4d7a-9b51-3d6a1f0c0b02"
+		missing     = "2b0b1c55-6f0e-4d7a-9b51-3d6a1f0c0b03"
+		deliverable = "2b0b1c55-6f0e-4d7a-9b51-3d6a1f0c0d01"
+		eventUUID   = "2b0b1c55-6f0e-4d7a-9b51-3d6a1f0c0c01"
+		privatePlan = "2b0b1c55-6f0e-4d7a-9b51-3d6a1f0c0a03"
+	)
+
+	shared := []*repository.ACLEntry{
+		{Uri: ownerClaims.Subject, Permissions: []string{"r", "w"}},
+		{Uri: otherClaims.Subject, Permissions: []string{"r"}},
+	}
+
+	write := func(id string, doc *newsdoc.Document, acl []*repository.ACLEntry) {
+		t.Helper()
+
+		_, err := owner.Update(ctx, &repository.UpdateRequest{
+			Uuid:     id,
+			Document: doc,
+			Acl:      acl,
+		})
+		test.Mustf(t, err, "write planning item %s", id)
+	}
+
+	write(planningA,
+		basePlanningDocument(planningA, assignment, deliverable, eventUUID),
+		shared)
+	// Shared with nobody but its creator.
+	write(privatePlan,
+		basePlanningDocument(privatePlan, privateTask, "", ""), nil)
+
+	get := func(
+		t *testing.T, client repository.Documents, want ...*repository.AssignmentInfo,
+	) {
+		t.Helper()
+
+		res, err := client.BulkGetAssignmentInfo(ctx,
+			&repository.BulkGetAssignmentInfoRequest{
+				Uuids: []string{assignment, privateTask, missing, planningA},
+			})
+		test.Mustf(t, err, "get assignment info")
+
+		slices.SortFunc(res.Items, func(a, b *repository.AssignmentInfo) int {
+			return strings.Compare(a.Uuid, b.Uuid)
+		})
+
+		test.EqualMessagef(t,
+			&repository.BulkGetAssignmentInfoResponse{
+				Items: want,
+			}, res, "expected the found and readable assignments")
+	}
+
+	inA := &repository.AssignmentInfo{
+		Uuid:             assignment,
+		PlanningUuid:     planningA,
+		EventUuid:        eventUUID,
+		DeliverableUuids: []string{deliverable},
+	}
+	inPrivate := &repository.AssignmentInfo{
+		Uuid:         privateTask,
+		PlanningUuid: privatePlan,
+	}
+
+	t.Run("Owner", func(t *testing.T) {
+		get(t, owner, inA, inPrivate)
+	})
+
+	t.Run("SharedPlanningItem", func(t *testing.T) {
+		// The private planning item's assignment is left out like the
+		// missing one.
+		get(t, other, inA)
+	})
+
+	t.Run("ElevatedScope", func(t *testing.T) {
+		get(t, readAll, inA, inPrivate)
+	})
+
+	t.Run("MovedAssignment", func(t *testing.T) {
+		// The assignment is added to planningB, and then removed from
+		// planningA, as a client moving it would do. Its deliverable
+		// goes with it.
+		write(planningB,
+			basePlanningDocument(planningB, assignment, deliverable, ""),
+			shared)
+		write(planningA,
+			basePlanningDocument(planningA, "", "", eventUUID), shared)
+
+		get(t, other, &repository.AssignmentInfo{
+			Uuid:             assignment,
+			PlanningUuid:     planningB,
+			DeliverableUuids: []string{deliverable},
+		})
+	})
+
+	t.Run("InvalidRequests", func(t *testing.T) {
+		tooMany := make([]string, 201)
+		for i := range tooMany {
+			tooMany[i] = uuid.NewString()
+		}
+
+		cases := map[string]*repository.BulkGetAssignmentInfoRequest{
+			"no uuids": {},
+			"bad uuid": {Uuids: []string{"nope"}},
+			"too many": {Uuids: tooMany},
+		}
+
+		for name, req := range cases {
+			t.Run(name, func(t *testing.T) {
+				_, err := other.BulkGetAssignmentInfo(ctx, req)
+				test.IsRPCError(t, err, connect.CodeInvalidArgument)
+			})
+		}
+	})
+}
+
+// TestGetMatchingBoundedType checks that a type configured as a bounded
+// collection through the API can be listed by type. The configuration used to
+// only store the flag in the configuration JSON, so GetMatching accepted the
+// request but the query, which filters on the column, matched nothing.
+func TestGetMatchingBoundedType(t *testing.T) {
+	if testing.Short() {
+		t.SkipNow()
+	}
+
+	t.Parallel()
+
+	logger := slog.New(test.NewLogHandler(t, slog.LevelError))
+
+	tc := testingAPIServer(t, logger, testingServerOptions{})
+
+	schemasClient := tc.SchemasClient(t,
+		itest.StandardClaims(t, "schema_admin"))
+
+	client := tc.DocumentsClient(t,
+		itest.StandardClaims(t, "doc_read doc_write"))
+
+	ctx := t.Context()
+
+	_, err := schemasClient.ConfigureType(ctx,
+		&repository.ConfigureTypeRequest{
+			Type: "core/article",
+			Configuration: &repository.TypeConfiguration{
+				BoundedCollection: true,
+			},
+		})
+	test.Mustf(t, err, "configure core/article as a bounded collection")
+
+	want := []string{
+		"b0a7c8e1-1778-4f00-9abc-000000000001",
+		"b0a7c8e1-1778-4f00-9abc-000000000002",
+	}
+
+	for _, id := range want {
+		_, err := client.Update(ctx, &repository.UpdateRequest{
+			Uuid:     id,
+			Document: baseDocument(id, "article://test/bounded/"+id),
+		})
+		test.Mustf(t, err, "create document %s", id)
+	}
+
+	// The configuration reaches the in-memory type configuration through a
+	// notification, wait until GetMatching accepts the type.
+	var res *repository.GetMatchingResponse
+
+	deadline := time.Now().Add(5 * time.Second)
+
+	for {
+		res, err = client.GetMatching(ctx, &repository.GetMatchingRequest{
+			Type: "core/article",
+		})
+		if err == nil {
+			break
+		}
+
+		if !elephantrpc.IsCode(err, connect.CodeInvalidArgument) ||
+			time.Now().After(deadline) {
+			t.Fatalf("get matching documents: %v", err)
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	got := make([]string, len(res.Matches))
+
+	for i, m := range res.Matches {
+		got[i] = m.Uuid
+	}
+
+	slices.Sort(got)
+
+	test.EqualDiff(t, want, got, "list the documents of the bounded type")
+}

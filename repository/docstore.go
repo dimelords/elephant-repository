@@ -32,6 +32,10 @@ type DocStore interface {
 	BulkGetDocuments(
 		ctx context.Context, documents []BulkGetReference,
 	) ([]BulkGetItem, error)
+	// ListDocuments lists documents matching a selector, in UUID order.
+	ListDocuments(
+		ctx context.Context, q ListDocumentsQuery,
+	) ([]ListedDocument, error)
 	GetVersion(
 		ctx context.Context, uuid uuid.UUID, version int64,
 	) (DocumentUpdate, error)
@@ -132,6 +136,9 @@ type DocStore interface {
 	BulkGetDeliverableInfo(
 		ctx context.Context, uuids []uuid.UUID,
 	) ([]DeliverableInfo, error)
+	BulkGetAssignmentInfo(
+		ctx context.Context, uuids []uuid.UUID,
+	) ([]AssignmentInfo, error)
 	CreateUpload(ctx context.Context, upload Upload) error
 	GetAttachments(
 		ctx context.Context,
@@ -173,6 +180,15 @@ type DeliverableInfo struct {
 	PlanningUUID    *uuid.UUID
 	AssignmentUUID  *uuid.UUID
 	EventUUID       *uuid.UUID
+}
+
+// AssignmentInfo names the planning item an assignment currently belongs
+// to, the planning item's event, and the assignment's deliverables.
+type AssignmentInfo struct {
+	UUID         uuid.UUID
+	PlanningUUID uuid.UUID
+	EventUUID    *uuid.UUID
+	Deliverables []uuid.UUID
 }
 
 type Upload struct {
@@ -560,6 +576,12 @@ type DocumentMeta struct {
 	WorkflowState      string
 	WorkflowCheckpoint string
 	Attachments        []AttachmentRef
+	// RestoredFromRecord is the delete record that this generation was
+	// restored from, zero if it wasn't created by a restore.
+	RestoredFromRecord int64
+	// RestoredFromNonce is the nonce of the deleted generation that this
+	// generation was restored from, nil if it wasn't created by a restore.
+	RestoredFromNonce *uuid.UUID
 }
 
 type AttachmentRef struct {

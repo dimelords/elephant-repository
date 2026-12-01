@@ -104,7 +104,9 @@ WHERE uuid = @uuid;
 -- name: GetDocumentInfo :one
 SELECT
         d.uuid, d.type, d.uri, d.created, d.creator_uri, d.updated, d.updater_uri, d.current_version,
-        d.system_state, d.main_doc, d.nonce, l.uuid as lock_uuid, l.uri as lock_uri,
+        d.system_state, d.main_doc, d.nonce,
+        d.restored_from_record, d.restored_from_nonce,
+        l.uuid as lock_uuid, l.uri as lock_uri,
         l.created as lock_created, l.expires as lock_expires, l.app as lock_app,
         l.comment as lock_comment, l.token as lock_token,
         l.exclusivity as lock_exclusivity,
@@ -117,7 +119,9 @@ WHERE d.uuid = @uuid;
 -- name: BulkGetDocumentInfo :many
 SELECT
         d.uuid, d.type, d.uri, d.created, d.creator_uri, d.updated, d.updater_uri, d.current_version,
-        d.system_state, d.main_doc, d.nonce, l.uuid as lock_uuid, l.uri as lock_uri,
+        d.system_state, d.main_doc, d.nonce,
+        d.restored_from_record, d.restored_from_nonce,
+        l.uuid as lock_uuid, l.uri as lock_uri,
         l.created as lock_created, l.expires as lock_expires, l.app as lock_app,
         l.comment as lock_comment, l.token as lock_token,
         l.exclusivity as lock_exclusivity,
@@ -172,6 +176,41 @@ FROM refs AS r
                   OR v.version = r.version
            );
 
+-- name: ListDocumentsByType :many
+SELECT d.uuid, d.current_version
+FROM document AS d
+WHERE d.type = @type
+      AND d.uuid >= @from_uuid
+      AND d.system_state IS NULL
+ORDER BY d.uuid
+LIMIT sqlc.arg(row_limit)::bigint;
+
+-- name: ListDocumentsByStatus :many
+SELECT h.uuid, h.version::bigint AS status_version, d.current_version
+FROM status_heads AS h
+     INNER JOIN document AS d ON d.uuid = h.uuid
+WHERE h.type = @type::text
+      AND h.name = @status
+      AND h.uuid >= @from_uuid
+      AND h.version > 0
+      AND d.system_state IS NULL
+ORDER BY h.uuid
+LIMIT sqlc.arg(row_limit)::bigint;
+
+-- name: ListDocumentsByCheckpoint :many
+SELECT w.uuid, COALESCE(h.version, 0)::bigint AS status_version,
+       d.current_version
+FROM workflow_state AS w
+     INNER JOIN document AS d ON d.uuid = w.uuid
+     LEFT JOIN status_heads AS h ON h.uuid = w.uuid AND h.name = w.checkpoint
+WHERE w.type = @type
+      AND w.checkpoint = @checkpoint
+      AND w.uuid >= @from_uuid
+      AND d.system_state IS NULL
+      AND (NOT @require_head::bool OR h.version > 0)
+ORDER BY w.uuid
+LIMIT sqlc.arg(row_limit)::bigint;
+
 -- name: AcquireTXLock :exec
 SELECT pg_advisory_xact_lock(@id::bigint);
 
@@ -182,11 +221,13 @@ SELECT pg_notify(@channel::text, @message::text);
 INSERT INTO document(
        uuid, uri, type,
        created, creator_uri, updated, updater_uri, current_version,
-       main_doc, language, system_state, nonce
+       main_doc, language, system_state, nonce,
+       restored_from_record, restored_from_nonce
 ) VALUES (
        @uuid, @uri, @type,
        @created, @creator_uri, @created, @creator_uri, @version,
-       @main_doc, @language, @system_state, @nonce
+       @main_doc, @language, @system_state, @nonce,
+       sqlc.narg('restored_from_record'), sqlc.narg('restored_from_nonce')
 );
 
 -- name: ReadForRestore :one
@@ -212,7 +253,8 @@ INSERT INTO restore_request(
 );
 
 -- name: GetNextRestoreRequest :one
-SELECT r.id, r.uuid, d.nonce, r.delete_record_id, r.created, r.creator, r.spec
+SELECT r.id, r.uuid, d.nonce, dr.nonce AS restored_from_nonce,
+       r.delete_record_id, r.created, r.creator, r.spec
 FROM restore_request AS r
      INNER JOIN delete_record AS dr
            ON dr.id = r.delete_record_id
@@ -473,7 +515,7 @@ ORDER BY r.id DESC;
 -- name: GetDeleteRecordForUpdate :one
 SELECT id, uuid, uri, type, version, created, creator_uri, meta,
        main_doc, language, meta_doc_record, heads, finalised, purged,
-       attachments
+       attachments, nonce
 FROM delete_record
 WHERE id = @id AND uuid = @uuid
 FOR UPDATE;
@@ -1054,6 +1096,21 @@ FROM planning_deliverable pd
           ON d.uuid = pi.uuid
 WHERE pd.document = ANY(@uuids::uuid[])
 ORDER BY pd.document, d.updated DESC;
+
+-- name: BulkGetAssignmentInfo :many
+SELECT pa.uuid AS assignment_uuid,
+       pa.planning_item AS planning_uuid,
+       pi.event AS event_uuid,
+       ARRAY(
+         SELECT pd.document
+         FROM planning_deliverable pd
+         WHERE pd.assignment = pa.uuid
+         ORDER BY pd.document
+       )::uuid[] AS deliverable_uuids
+FROM planning_assignment pa
+     JOIN planning_item pi
+          ON pa.planning_item = pi.uuid
+WHERE pa.uuid = ANY(@uuids::uuid[]);
 
 -- name: CreateUpload :exec
 INSERT INTO upload(id, created_at, created_by, meta)

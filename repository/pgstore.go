@@ -25,7 +25,6 @@ import (
 	"github.com/ttab/elephant-repository/postgres"
 	"github.com/ttab/elephantine"
 	"github.com/ttab/elephantine/pg"
-	"github.com/ttab/elephantine/rpc"
 	"github.com/ttab/newsdoc"
 	"github.com/ttab/revisor"
 )
@@ -686,6 +685,14 @@ func (s *PGDocStore) RestoreDocument(
 		Version:     0,
 		Language:    record.Language,
 		SystemState: pg.Text(SystemStateRestoring),
+		RestoredFromRecord: pgtype.Int8{
+			Int64: deleteRecordID,
+			Valid: true,
+		},
+		RestoredFromNonce: pgtype.UUID{
+			Bytes: record.Nonce,
+			Valid: true,
+		},
 	})
 	if pg.IsConstraintError(err, "document_pkey") {
 		return StoreErrorf(ErrCodeFailedPrecondition,
@@ -899,6 +906,9 @@ type BulkGetItem struct {
 	UUID     uuid.UUID
 	Document newsdoc.Document
 	Version  int64
+	// Size is the size of the document data as loaded from the database,
+	// in bytes.
+	Size int
 }
 
 // BulkGetDocuments implements DocStore.
@@ -940,10 +950,119 @@ func (s *PGDocStore) BulkGetDocuments(
 			UUID:     row.UUID,
 			Document: d,
 			Version:  row.Version,
+			Size:     len(row.DocumentData),
 		})
 	}
 
 	return result, nil
+}
+
+// DocumentListSelector selects the documents to list. Status and Checkpoint
+// are mutually exclusive.
+type DocumentListSelector struct {
+	Type       string
+	Status     string
+	Checkpoint string
+}
+
+type ListDocumentsQuery struct {
+	Selector DocumentListSelector
+	// Current returns the current version of each document rather than
+	// the version the selected status head points at.
+	Current bool
+	// From is the inclusive lower bound for the document UUIDs to list.
+	From  uuid.UUID
+	Limit int64
+}
+
+type ListedDocument struct {
+	UUID    uuid.UUID
+	Version int64
+}
+
+// ListDocuments implements DocStore.
+func (s *PGDocStore) ListDocuments(
+	ctx context.Context, q ListDocumentsQuery,
+) ([]ListedDocument, error) {
+	sel := q.Selector
+
+	switch {
+	case sel.Status != "":
+		rows, err := s.reader.ListDocumentsByStatus(ctx,
+			postgres.ListDocumentsByStatusParams{
+				Type:     sel.Type,
+				Status:   sel.Status,
+				FromUuid: q.From,
+				RowLimit: q.Limit,
+			})
+		if err != nil {
+			return nil, fmt.Errorf("list documents by status: %w", err)
+		}
+
+		res := make([]ListedDocument, len(rows))
+
+		for i, r := range rows {
+			res[i] = ListedDocument{
+				UUID:    r.UUID,
+				Version: r.StatusVersion,
+			}
+
+			if q.Current {
+				res[i].Version = r.CurrentVersion
+			}
+		}
+
+		return res, nil
+	case sel.Checkpoint != "":
+		rows, err := s.reader.ListDocumentsByCheckpoint(ctx,
+			postgres.ListDocumentsByCheckpointParams{
+				Type:        sel.Type,
+				Checkpoint:  sel.Checkpoint,
+				FromUuid:    q.From,
+				RequireHead: !q.Current,
+				RowLimit:    q.Limit,
+			})
+		if err != nil {
+			return nil, fmt.Errorf(
+				"list documents by checkpoint: %w", err)
+		}
+
+		res := make([]ListedDocument, len(rows))
+
+		for i, r := range rows {
+			res[i] = ListedDocument{
+				UUID:    r.UUID,
+				Version: r.StatusVersion,
+			}
+
+			if q.Current {
+				res[i].Version = r.CurrentVersion
+			}
+		}
+
+		return res, nil
+	default:
+		rows, err := s.reader.ListDocumentsByType(ctx,
+			postgres.ListDocumentsByTypeParams{
+				Type:     sel.Type,
+				FromUuid: q.From,
+				RowLimit: q.Limit,
+			})
+		if err != nil {
+			return nil, fmt.Errorf("list documents by type: %w", err)
+		}
+
+		res := make([]ListedDocument, len(rows))
+
+		for i, r := range rows {
+			res[i] = ListedDocument{
+				UUID:    r.UUID,
+				Version: r.CurrentVersion,
+			}
+		}
+
+		return res, nil
+	}
 }
 
 func (s *PGDocStore) GetLastEvent(
@@ -1039,6 +1158,8 @@ func eventlogRowToEvent(r postgres.GetEventlogRow) (Event, error) {
 		e.DetachedObjects = extra.DetachedObjects
 		e.DeleteRecordID = extra.DeleteRecordID
 		e.SchemaGeneration = extra.SchemaGeneration
+		e.RestoredFromRecord = extra.RestoredFromRecord
+		e.RestoredFromNonce = extra.RestoredFromNonce
 	}
 
 	if r.Acl != nil {
@@ -1104,6 +1225,8 @@ func (s *PGDocStore) GetCompactedEventlog(
 			e.DeleteRecordID = extra.DeleteRecordID
 			e.Timespans = extra.Timespans
 			e.Labels = extra.Labels
+			e.RestoredFromRecord = extra.RestoredFromRecord
+			e.RestoredFromNonce = extra.RestoredFromNonce
 		}
 
 		if res[i].Acl != nil {
@@ -1507,6 +1630,8 @@ func (s *PGDocStore) GetDocumentMeta(
 		MainDocument:       mainDoc,
 		WorkflowState:      info.WorkflowState.String,
 		WorkflowCheckpoint: info.WorkflowCheckpoint.String,
+		RestoredFromRecord: info.RestoredFromRecord.Int64,
+		RestoredFromNonce:  pg.ToUUIDPointer(info.RestoredFromNonce),
 		Lock: Lock{
 			Token:       info.LockToken.String,
 			URI:         info.LockUri.String,
@@ -1598,6 +1723,8 @@ func (s *PGDocStore) BulkGetDocumentMeta(
 			MainDocument:       mainDoc,
 			WorkflowState:      info.WorkflowState.String,
 			WorkflowCheckpoint: info.WorkflowCheckpoint.String,
+			RestoredFromRecord: info.RestoredFromRecord.Int64,
+			RestoredFromNonce:  pg.ToUUIDPointer(info.RestoredFromNonce),
 			Lock: Lock{
 				Token:       info.LockToken.String,
 				URI:         info.LockUri.String,
@@ -1777,8 +1904,12 @@ func (s *PGDocStore) ConfigureType(
 
 		err := q.SetTypeConfiguration(ctx,
 			postgres.SetTypeConfigurationParams{
-				Type:          docType,
-				Configuration: typeConfigurationToDB(configuration),
+				Type: docType,
+				// The column is what SelectBoundedDocumentsWithType
+				// filters on, the configuration JSON is what
+				// GetMatching checks, so they must agree.
+				BoundedCollection: configuration.BoundedCollection,
+				Configuration:     typeConfigurationToDB(configuration),
 			})
 		if err != nil {
 			return fmt.Errorf("write configuration to database: %w", err)
@@ -1956,15 +2087,14 @@ func (s *PGDocStore) Update(
 			if err != nil {
 				return nil, fmt.Errorf(
 					"check if %q (%s) has been uploaded: %w",
-					name, upload, err,
+					name, upload.ID, err,
 				)
 			}
 
 			if !exists {
-				return nil, rpc.InvalidArgumentf(
-					"attach_objects",
+				return nil, StoreErrorf(ErrCodeBadRequest,
 					"no object uploaded for %q (%s)",
-					name, upload,
+					name, upload.ID,
 				)
 			}
 		}
@@ -2975,6 +3105,29 @@ func (s *PGDocStore) BulkGetDeliverableInfo(
 			PlanningUUID:    &r.PlanningUuid,
 			AssignmentUUID:  &r.AssignmentUuid,
 			EventUUID:       pg.ToUUIDPointer(r.EventUuid),
+		}
+	}
+
+	return result, nil
+}
+
+// BulkGetAssignmentInfo implements DocStore.
+func (s *PGDocStore) BulkGetAssignmentInfo(
+	ctx context.Context, uuids []uuid.UUID,
+) ([]AssignmentInfo, error) {
+	rows, err := s.reader.BulkGetAssignmentInfo(ctx, uuids)
+	if err != nil {
+		return nil, fmt.Errorf("read from database: %w", err)
+	}
+
+	result := make([]AssignmentInfo, len(rows))
+
+	for i, r := range rows {
+		result[i] = AssignmentInfo{
+			UUID:         r.AssignmentUuid,
+			PlanningUUID: r.PlanningUuid,
+			EventUUID:    pg.ToUUIDPointer(r.EventUuid),
+			Deliverables: r.DeliverableUuids,
 		}
 	}
 
